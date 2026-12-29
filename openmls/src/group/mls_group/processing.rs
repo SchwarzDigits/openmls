@@ -14,6 +14,7 @@ use openmls_traits::signatures::Signer;
 #[cfg(any(not(feature = "virtual-clients-draft"), feature = "test-utils", test))]
 use crate::messages::group_info::GroupInfo;
 use crate::{
+    credentials::CredentialWithKey,
     framing::mls_content::FramedContentBody,
     group::{errors::MergeCommitError, LeafNodeLifetimePolicy, StageCommitError, ValidationError},
     storage::OpenMlsProvider,
@@ -304,7 +305,13 @@ impl MlsGroup {
                 epoch,
                 authenticated_data,
             } => {
-                let credential = self.credential()?.clone();
+                let credential = CredentialWithKey {
+                    credential: self.credential()?.clone(),
+                    signature_key: self
+                        .own_leaf_node()
+                        .map(|l| l.signature_key().clone())
+                        .ok_or_else(|| LibraryError::custom("Own leaf node missing"))?,
+                };
                 #[cfg_attr(not(feature = "extensions-draft"), allow(unused_mut))]
                 let mut processed = ProcessedMessage::new(
                     self.group_id().clone(),
@@ -544,10 +551,20 @@ impl MlsGroup {
         // epochs that lost their last reference are released.
         #[cfg(feature = "virtual-clients-draft")]
         if staged_commit.self_removed() {
-            self.drop_all_vc_derivation_epoch_references(provider.storage())
+            Self::drop_vc_derivation_epoch_references(
+                provider.storage(),
+                self.group_id(),
+                DerivationEpochLog::Delete,
+            )
+            .await
+            .map_err(|e| {
+                log::error!("vc: drop derivation epoch references on self-removal: {e:?}");
+                MergeCommitError::StorageError(e)
+            })?;
+            Self::delete_unreferenced_vc_derivation_epochs(provider.storage())
                 .await
                 .map_err(|e| {
-                    log::error!("vc: drop derivation epoch references on self-removal: {e:?}");
+                    log::error!("vc: release derivation epochs on self-removal: {e:?}");
                     MergeCommitError::StorageError(e)
                 })?;
         } else {
@@ -605,11 +622,12 @@ impl MlsGroup {
             .await
             .map_err(MergeCommitError::StorageError)?;
 
-        // Delete own KeyPackageBundles
-        self.own_leaf_nodes.clear();
-        provider
-            .storage()
-            .delete_own_leaf_nodes(self.group_id())
+        // Delete our own update leaf nodes and their encryption key pairs. Any
+        // update of ours that this commit did not apply is now dead: its
+        // proposal was dropped from the queue and the new epoch doesn't use
+        // its key. Any encryption key pair of an applied leaf node lives on
+        // in epoch encryption key pairs.
+        self.delete_own_leaf_nodes_and_key_pairs(provider.storage())
             .await
             .map_err(MergeCommitError::StorageError)?;
 
@@ -1021,7 +1039,7 @@ impl MlsGroup {
         &self,
         provider: &Provider,
         content: AuthenticatedContent,
-        credential: Credential,
+        credential: CredentialWithKey,
         lifetime_policy: LeafNodeLifetimePolicy,
         #[cfg(feature = "virtual-clients-draft")] emulator_sender_leaf_index: Option<LeafNodeIndex>,
     ) -> Result<ProcessedMessage, ProcessMessageError<Provider::StorageError>> {
@@ -1191,7 +1209,7 @@ impl MlsGroup {
         &self,
         provider: &Provider,
         content: AuthenticatedContent,
-        credential: Credential,
+        credential: CredentialWithKey,
     ) -> Result<ProcessedMessage, ProcessMessageError<Provider::StorageError>> {
         #[cfg(feature = "virtual-clients-draft")]
         let emulator_sender_leaf_index: Option<crate::binary_tree::LeafNodeIndex> = None;
